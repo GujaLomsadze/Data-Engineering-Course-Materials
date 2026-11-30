@@ -1,0 +1,30 @@
+# Instructor-only material (old syllabi, internal notes, tools)
+_instructor/
+
+# Secrets
+.env
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local data produced by labs
+data/
+*.parquet
+*.duckdb
+*.duckdb.wal
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+/*.docx
