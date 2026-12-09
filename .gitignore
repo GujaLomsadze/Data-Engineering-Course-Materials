@@ -1,5 +1,7 @@
 # Instructor-only material (old syllabi, internal notes, tools)
 _instructor/
+_guja/
+CLAUDE.local.md
 
 # Secrets
 .env
