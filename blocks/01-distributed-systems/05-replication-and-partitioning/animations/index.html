@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lecture 05 animations</title>
+<style>
+  body { margin: 0; background: #121212; color: #e8e8e8; font: 17px/1.5 system-ui, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 32px 20px; }
+  h1 { font-size: 30px; margin: 0 0 4px; }
+  h2 { font-size: 21px; margin: 32px 0 4px; }
+  p { margin: 0; color: #aaa; }
+  ul { list-style: none; margin: 14px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; }
+  li a { display: block; height: 100%; box-sizing: border-box; padding: 14px 18px; border: 1px solid #3a3a3a; border-radius: 8px; background: #1a1a1a; color: #aaa; text-decoration: none; }
+  li a:hover, li a:focus-visible { border-color: #4dabf7; outline: none; }
+  li strong { display: block; color: #4dabf7; font-size: 19px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Replication and Partitioning</h1>
+  <p>Lecture 05. Pick a topic, then press → to step through its scenes.</p>
+
+  <h2>Replication: copies of the same data</h2>
+  <p>For surviving failures and serving more reads.</p>
+  <ul>
+    <li><a href="replication.html#pb"><strong>Primary-backup</strong>One node works, one waits. What is lost when the primary crashes?</a></li>
+    <li><a href="replication.html#lf"><strong>Leader / followers</strong>Async, sync, stale reads, and why a write can hang.</a></li>
+    <li><a href="replication.html#ml"><strong>Multi-leader</strong>Two nodes accept writes to the same key. Who wins?</a></li>
+    <li><a href="replication.html#ll"><strong>Leaderless</strong>Quorums (N, W, R) and read repair.</a></li>
+  </ul>
+
+  <h2>Partitioning (sharding): splitting the data</h2>
+  <p>For more data and more writes than one node can take.</p>
+  <ul>
+    <li><a href="partitioning.html#split"><strong>Range vs hash</strong>Cheap range reads or evenly spread writes.</a></li>
+    <li><a href="partitioning.html#modn"><strong>Hash mod N</strong>Add one node and watch almost every key move.</a></li>
+    <li><a href="partitioning.html#ring"><strong>Consistent hashing</strong>The ring, adding and losing nodes, virtual nodes.</a></li>
+    <li><a href="partitioning.html#hot"><strong>Hot keys</strong>One famous key overloads one node. More nodes don't help.</a></li>
+  </ul>
+</main>
+</body>
+</html>

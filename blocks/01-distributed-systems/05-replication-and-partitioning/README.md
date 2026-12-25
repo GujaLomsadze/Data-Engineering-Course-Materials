@@ -11,6 +11,7 @@ Block 1 · Distributed Systems
 ## Materials
 
 - Slides: [`slides/`](slides/)
+- Animations: [`animations/`](animations/). Pull the repo and open `animations/index.html` in a browser (works offline)
 - Lab: [`lab/`](lab/)
 
 ## Homework

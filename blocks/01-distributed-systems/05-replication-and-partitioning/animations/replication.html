@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replication animation</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #121212; overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  nav { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px; background: #1a1a1a; font: 15px system-ui, sans-serif; }
+  nav a { color: #ccc; text-decoration: none; padding: 6px 12px; border-radius: 6px; }
+  nav a:hover { background: #2a2a2a; }
+  nav a:focus-visible { outline: 2px solid #ffd43b; }
+  nav a[aria-current] { background: #1c4a70; color: #fff; }
+  nav .far { margin-left: auto; }
+  canvas { display: block; width: 100%; flex: 1; min-height: 0; }
+</style>
+</head>
+<body>
+<nav aria-label="Topics">
+  <a href="index.html">☰ All topics</a>
+  <a href="#pb" data-t="pb">1 Primary-backup</a>
+  <a href="#lf" data-t="lf">2 Leader / followers</a>
+  <a href="#ml" data-t="ml">3 Multi-leader</a>
+  <a href="#ll" data-t="ll">4 Leaderless</a>
+  <a class="far" href="partitioning.html">Partitioning →</a>
+</nav>
+<canvas id="c" aria-label="Animated replication: primary-backup, leader and followers, multi-leader, leaderless quorums"></canvas>
+<script>
+// ---- Topics. Entering a topic resets the simulation; moving forward inside one continues it.
+// need = follower confirmations before the leader says OK; lag = seconds to copy to each node
+const TOPICS = {
+  pb: { name: "Primary-backup", clients: [[140, 260], [140, 480]], nodes: [[540, 260], [900, 480]] },
+  lf: { name: "Leader / followers", clients: [[140, 370], [1060, 370]], nodes: [[470, 370], [800, 220], [800, 510]] },
+  ml: { name: "Multi-leader", clients: [[140, 370], [1060, 370]], nodes: [[430, 370], [770, 370]] },
+  ll: { name: "Leaderless", clients: [[140, 370], [1060, 370]], nodes: [[600, 195], [600, 350], [600, 505]] },
+};
+const SCENES = [
+  { topic: "pb", title: "One works, one waits", text: "All reads and writes go to the primary. It says OK at once and copies the write to the backup a moment later (async).",
+    set: { need: 0, lag: [3, 3] } },
+  { topic: "pb", title: "The primary crashes", text: "The backup is promoted and the app continues. But the last write got an OK and was never copied: it is lost.",
+    set: {}, enter() { when(unreplicated, () => crash(leader())); } },
+  { topic: "pb", title: "The old primary returns", text: "It comes back as the backup. The write that only it had is thrown away, and it copies from the new primary.",
+    set: {}, enter() { when(() => leader() && nodes.some((n) => !n.alive), healAll); } },
+
+  { topic: "lf", title: "Async: fast, but reads can be stale", text: "The leader says OK before the followers have the write. Read from a follower too early and you get the old value.",
+    set: { need: 0, lag: [3, 3, 3] } },
+  { topic: "lf", title: "Sync: wait for both followers", text: "OK only after both followers applied the write. No stale reads, but every write is slower.",
+    set: { need: 2, lag: [1.2, 1.2, 1.2] } },
+  { topic: "lf", title: "Sync: one follower dies", text: "The leader still waits for both. The write hangs. Reads work, writes don't: this is the availability you paid.",
+    set: { need: 2 }, enter() { when(() => nodes.every(newestOf), () => crash(nodes.filter((n) => n.role !== "leader").pop())); } },
+  { topic: "lf", title: "Wait for any one follower", text: "One confirmation is enough, so the stuck write finishes and writes continue with a follower down.",
+    set: { need: 1 } },
+
+  { topic: "ml", title: "Two leaders, different keys", text: "Each app writes to its nearest leader and gets a fast OK. The leaders copy to each other. No conflicts here.",
+    set: { same: false, lag: [1.6, 1.6] } },
+  { topic: "ml", title: "Two leaders, same key", text: "Both apps write x at the same time, and both get an OK. Last write wins: the other write silently disappears.",
+    set: { same: true } },
+  { topic: "ml", title: "The link breaks", text: "Both sides keep accepting writes, so the system stays available. But now x has two different values.",
+    set: { same: true }, enter() { when(() => true, () => { cut = true; }); } },
+  { topic: "ml", title: "The link heals", text: "The leaders compare values and find a conflict. They agree again, but one side's write is gone.",
+    set: { same: true }, enter() { when(() => cut && differs(), heal); } },
+
+  { topic: "ll", title: "Leaderless: N=3, W=2, R=2", text: "The app writes to all 3 replicas and needs 2 confirmations. A read needs 2 answers, and the newest one wins.",
+    set: { W: 2, R: 2, ask: 3, lag: [0.9, 1.1, 1.3], writes: true } },
+  { topic: "ll", title: "One replica dies", text: "2 of 3 still answer, so reads and writes continue. There is no failover, because there is no leader to replace.",
+    set: { W: 2, R: 2, ask: 3, lag: [0.9, 1.1, 1.3], writes: true }, enter() { when(() => newestOf(nodes[2]), () => crash(nodes[2])); } },
+  { topic: "ll", title: "It returns: read repair", text: "New writes are paused. The replica returns with an old value. A read notices and sends it the newest one.",
+    set: { W: 2, R: 2, ask: 3 }, enter() {
+      when(() => !nodes[2].alive && newestOf(nodes[2]) && newestOf(nodes[0]) > newestOf(nodes[2]), () => { cfg.writes = false; });
+      when(() => !writing(), healAll); } },
+  { topic: "ll", title: "W=1, R=1: fast, but no overlap", text: "One confirmation, one answer. 1 + 1 is not more than 3, so a read can hit the slow replica (3) and get an old value.",
+    set: { W: 1, R: 1, ask: 1, lag: [0.9, 1.1, 6] }, enter() { when(() => true, () => { cfg.writes = true; }); } },
+];
+const TRAVEL = 0.9;        // seconds for a message between an app and a node
+const WRITE_GAP = 1.5;     // seconds between an OK and the next write
+const READ_GAP = 0.8;      // seconds between an answer and the next read
+const ML_EVERY = 5;        // multi-leader: both apps write together this often
+const FAILOVER = 2.5;      // seconds without a leader before a follower is promoted
+const RETRY = 1.5;         // seconds before an app resends after a lost message
+
+const W = 1200, H = 640, BW = 150, BH = 90;
+const COL = { text: "#e8e8e8", line: "#d0d0d0", link: "#333", node: "#4dabf7", leader: "#51cf66", bad: "#ff6b6b",
+              write: "#e599f7", copy: "#4dabf7", ok: "#51cf66", read: "#ffd43b" };
+const FONT = '"Segoe Print", "Comic Sans MS", "Comic Neue", cursive';
+const c = document.getElementById("c"), ctx = c.getContext("2d");
+const SPEEDS = [0.25, 0.5, 1, 1.5, 2, 3];
+let speed = 2, paused = false, scene = 0;
+let topic, cfg, nodes, clients, msgs, ops, pending, cut, now, nextId, stats, noLeader, rr, mlTimer, acked, okWrites;
+
+const isLog = () => topic === "pb" || topic === "lf";     // topics with a single leader and an ordered log
+const leader = () => nodes.find((n) => n.alive && n.role === "leader");
+const newestOf = (n) => (isLog() ? (n.log.length ? n.log[n.log.length - 1] : 0) : n.data.x ? n.data.x.v : 0);
+const when = (cond, act) => pending.push({ cond, act });  // scene actions wait until they make sense
+const writing = () => ops.some((o) => o.kind === "write");
+const differs = () => ["x", "y"].some((k) => (nodes[0].data[k] || {}).v !== (nodes[1].data[k] || {}).v);
+const unreplicated = () => { const L = leader(); return L && L.log.some((v) => acked.has(v) && nodes.every((n) => n === L || !n.log.includes(v))); };
+
+function resetTopic(t) {
+  topic = t; cfg = { need: 0, lag: [1, 1, 1], writes: true };
+  nodes = TOPICS[t].nodes.map(([x, y], id) => ({ id, x, y, alive: true, role: isLog() ? (id ? "follower" : "leader") : t === "ml" ? "leader" : "replica",
+    log: [], data: {}, sent: [0, 0, 0], match: [0, 0, 0], wait: [], arrive: [0, 0, 0], flash: 0 }));
+  clients = TOPICS[t].clients.map(([x, y], id) => ({ id, x, y, timer: id ? 1.2 : 0.4, note: "", col: "#999", seq: 0 }));
+  msgs = []; ops = []; pending = []; cut = false; now = 0; nextId = 0; noLeader = 0; rr = 0; mlTimer = 0.5; acked = new Set();
+  okWrites = 0; stats = { reads: 0, stale: 0, lost: new Set() };
+}
+
+// ---- messages: from/to are objects with x, y; a message to or from a dead node is visibly lost
+function send(from, to, type, body = {}, dur = TRAVEL) { msgs.push({ from, to, type, dur, t: 0, ...body }); }
+function lose(m) { if (m.lost) return; m.lost = true; m.at = Math.min(m.t, 1); m.t = 0; m.dur = 0.7; if (m.op) m.op.retry = RETRY; }
+function crash(n) {
+  if (!n || !n.alive) return;
+  n.alive = false; n.wait = [];
+  msgs.forEach((m) => (m.from === n || m.to === n) && lose(m));
+  ops.forEach((o) => o.at === n && (o.retry = RETRY));
+}
+function recover(n) {
+  if (n.alive) return;
+  const L = leader();
+  n.alive = true;
+  if (isLog()) {
+    if (L) follow(n, L);
+    else if (n.role === "leader") nodes.forEach((f) => f !== n && follow(f, n));
+  } else if (topic === "ml") syncAll();
+}
+function healAll() { nodes.forEach(recover); }
+function heal() { cut = false; syncAll(); }
+
+// ---- single leader: an ordered log, streamed to followers
+function follow(n, L) {        // throw away whatever the leader doesn't have, then copy from there
+  let k = 0; while (k < n.log.length && n.log[k] === L.log[k]) k++;
+  n.log.length = k; n.role = "follower"; n.wait = []; L.sent[n.id] = k; L.match[n.id] = k; L.arrive[n.id] = 0;
+}
+function promote() {
+  const n = nodes.filter((x) => x.alive).sort((a, b) => b.log.length - a.log.length)[0];
+  if (!n) return;
+  msgs.forEach((m) => m.type === "copy" && lose(m));
+  nodes.forEach((x) => { if (x !== n) x.role = "follower"; });
+  n.role = "leader"; n.wait = [];
+  nodes.forEach((x) => x !== n && x.alive && follow(x, n));
+  for (const v of acked) if (!n.log.includes(v)) { stats.lost.add(v); acked.delete(v); }
+  ops.forEach((o) => { if (o.kind === "read") o.expect = Math.max(0, ...acked); });
+}
+function stepLog(dt) {
+  const L = leader();
+  if (!L) { if ((noLeader += dt) > FAILOVER) { noLeader = 0; promote(); } return; }
+  noLeader = 0;
+  for (const f of nodes) {
+    if (f === L || !f.alive) continue;
+    while (L.sent[f.id] < L.log.length) {   // a stream: later entries never overtake earlier ones
+      const at = Math.max(now + cfg.lag[f.id], L.arrive[f.id] + 0.05); L.arrive[f.id] = at;
+      const i = L.sent[f.id]++; send(L, f, "copy", { i, v: L.log[i] }, at - now);
+    }
+  }
+  L.wait = L.wait.filter((o) => {
+    const i = L.log.indexOf(o.v);
+    if (nodes.filter((f) => f !== L && L.match[f.id] > i).length < cfg.need) return true;
+    send(L, clients[0], "ok", { op: o, v: o.v }); return false;
+  });
+}
+
+// ---- multi-leader: version vectors detect conflicts, last write wins resolves them
+function syncTo(a, key) { const b = nodes[1 - a.id], r = a.data[key]; if (r && a.alive && b.alive && !cut) send(a, b, "xcopy", { key, rec: r, v: r.v }, cfg.lag[a.id]); }
+function syncAll() { nodes.forEach((n) => Object.keys(n.data).forEach((k) => syncTo(n, k))); }
+function merge(n, key, inc) {
+  const cur = n.data[key];
+  if (!cur || inc.vc.every((x, i) => x >= cur.vc[i])) { if (!cur || cur.v !== inc.v) n.flash = 1; n.data[key] = inc; return; }
+  if (cur.vc.every((x, i) => x >= inc.vc[i])) return;
+  const incWins = inc.ts > cur.ts || (inc.ts === cur.ts && inc.by > cur.by), win = incWins ? inc : cur, gone = incWins ? cur : inc;
+  if (gone.by !== win.by) stats.lost.add(gone.v);
+  n.data[key] = { ...win, vc: cur.vc.map((x, i) => Math.max(x, inc.vc[i])) }; n.flash = 1;
+}
+
+// ---- apps
+function startWrite(cl, key = "x") {
+  if (ops.some((o) => o.kind === "write" && o.cl === cl)) return;    // one write at a time per app
+  const v = topic === "ml" ? "AB"[cl.id] + ++cl.seq : ++nextId;
+  const o = { kind: "write", cl, key, v, t: 0, acks: new Set() }; ops.push(o); dispatch(o);
+}
+function startRead(cl) { const o = { kind: "read", cl, key: "x", t: 0, expect: Math.max(0, ...acked), got: new Map() }; ops.push(o); dispatch(o); }
+function dispatch(o) {
+  o.retry = 0;
+  if (topic === "ll") {
+    const targets = o.kind === "write" ? nodes.filter((n) => !o.acks.has(n.id))
+      : cfg.ask === 1 ? [nodes.filter((n) => n.alive)[rr++ % Math.max(1, nodes.filter((n) => n.alive).length)]].filter(Boolean)
+      : nodes.filter((n) => !o.got.has(n.id));
+    if (!targets.length) { o.retry = RETRY; return; }
+    targets.forEach((n) => send(o.cl, n, o.kind, { op: o, v: o.v }, o.kind === "write" ? cfg.lag[n.id] : TRAVEL));
+    return;
+  }
+  let n;
+  if (topic === "ml") n = nodes[o.cl.id];
+  else if (o.kind === "write" || topic === "pb") n = leader();
+  else { const f = nodes.filter((x) => x.alive && x.role !== "leader"); n = f.length ? f[rr++ % f.length] : leader(); }
+  if (!n || !n.alive) { o.retry = RETRY; return; }
+  o.at = n; send(o.cl, n, o.kind, { op: o, v: o.v });
+}
+function finish(o, v) {
+  o.done = true; ops = ops.filter((x) => x !== o);
+  if (o.kind === "write") { o.cl.note = `${o.key}=${o.v}  OK`; o.cl.col = COL.ok; o.cl.timer = WRITE_GAP; acked.add(o.v); okWrites++; return; }
+  const stale = v < o.expect; stats.reads++; if (stale) stats.stale++;
+  o.cl.note = v ? (stale ? `got x=${v}, STALE (x=${o.expect})` : `got x=${v}`) : "got nothing yet";
+  o.cl.col = stale ? COL.bad : COL.ok; o.cl.timer = READ_GAP;
+}
+
+function deliver(m) {
+  const n = m.to, o = m.op;
+  if (m.type === "write") {
+    if (isLog()) {
+      if (n.role !== "leader") { o.retry = RETRY; return; }
+      if (!n.log.includes(o.v)) { n.log.push(o.v); n.flash = 1; }
+      if (!n.wait.includes(o)) n.wait.push(o);
+    } else if (topic === "ml") {
+      const cur = n.data[o.key];
+      if (!cur || cur.v !== o.v) {
+        const vc = cur ? [...cur.vc] : [0, 0]; vc[n.id]++;
+        n.data[o.key] = { v: o.v, vc, ts: now, by: n.id }; n.flash = 1; syncTo(n, o.key);
+      }
+      send(n, o.cl, "ok", { op: o, v: o.v });
+    } else {
+      if (o.v > newestOf(n)) { n.data.x = { v: o.v }; n.flash = 1; }
+      send(n, o.cl, "ok", { op: o, v: o.v, node: n.id });
+    }
+  } else if (m.type === "copy") {
+    if (m.i === n.log.length) { n.log.push(m.v); n.flash = 1; }
+    send(n, m.from, "copied", { len: n.log.length }, 0.6);
+  } else if (m.type === "copied") {
+    if (n.role === "leader") n.match[m.from.id] = Math.max(n.match[m.from.id], m.len);
+  } else if (m.type === "xcopy") merge(n, m.key, m.rec);
+  else if (m.type === "read") send(n, o.cl, "answer", { op: o, v: newestOf(n), node: n.id });
+  else if (m.type === "repair") { if (m.v > newestOf(n)) { n.data.x = { v: m.v }; n.flash = 1; } }
+  else if (m.type === "ok") {
+    if (o.done) return;
+    if (topic !== "ll") return finish(o);
+    o.acks.add(m.node); if (o.acks.size >= cfg.W) finish(o);
+  } else if (m.type === "answer") {
+    if (topic !== "ll") { if (!o.done) finish(o, m.v); return; }
+    o.got.set(m.node, m.v);
+    const best = Math.max(...o.got.values());
+    if (!o.done && o.got.size >= cfg.R) finish(o, best);
+    if (o.done && cfg.R > 1) o.got.forEach((v, id) => {      // read repair, also for answers that come late
+      if (v < best) { o.got.set(id, best); send(o.cl, nodes[id], "repair", { v: best }); }
+    });
+  }
+}
+
+function step(dt) {
+  now += dt;
+  if (pending.length && pending[0].cond()) pending.shift().act();
+  if (isLog()) stepLog(dt);
+  for (const o of [...ops]) { o.t += dt; if (o.retry > 0 && (o.retry -= dt) <= 0) dispatch(o); }
+  if (topic === "ml") { if ((mlTimer -= dt) <= 0) { mlTimer = ML_EVERY; startWrite(clients[0]); startWrite(clients[1], cfg.same ? "x" : "y"); } }
+  else clients.forEach((cl) => {
+    if (ops.some((o) => o.cl === cl) || (cl.timer -= dt) > 0) return;
+    if (cl.id === 1) startRead(cl); else if (cfg.writes) startWrite(cl);
+  });
+  nodes.forEach((n) => { n.flash = Math.max(0, n.flash - dt * 1.5); });
+  for (const m of [...msgs]) {
+    if (!m.lost && cut && m.type === "xcopy") lose(m);
+    m.t += dt / m.dur;
+    if (m.t < 1) continue;
+    if (!m.lost && m.to.alive === false) { lose(m); continue; }
+    m.done = true; if (!m.lost) deliver(m);
+  }
+  msgs = msgs.filter((m) => !m.done);
+}
+
+// ---- drawing (slightly wobbly lines, to match a whiteboard)
+const wob = (x, y, s) => [x + Math.sin(s * 12.9 + x) * 1.2, y + Math.cos(s * 7.3 + y) * 1.2];
+function line(x1, y1, x2, y2, color, w = 2, dash = []) {
+  ctx.strokeStyle = color; ctx.lineWidth = w; ctx.setLineDash(dash); ctx.beginPath();
+  const [a, b] = wob(x1, y1, 1), [d, e] = wob(x2, y2, 2);
+  ctx.moveTo(a, b); ctx.quadraticCurveTo((a + d) / 2 + 2, (b + e) / 2 - 2, d, e); ctx.stroke(); ctx.setLineDash([]);
+}
+function box(x, y, w, h, color, lw = 2) {
+  const l = x - w / 2, r = x + w / 2, t = y - h / 2, b = y + h / 2;
+  ctx.fillStyle = "#1a1a1a"; ctx.fillRect(l, t, w, h);
+  line(l, t, r, t, color, lw); line(r, t, r, b, color, lw); line(r, b, l, b, color, lw); line(l, b, l, t, color, lw);
+}
+function label(t, x, y, size, color, align = "center") {
+  ctx.fillStyle = color; ctx.font = `${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = "middle"; ctx.fillText(t, x, y);
+}
+function wrapped(t, x, y, size, color, width) {
+  ctx.font = `${size}px ${FONT}`; let row = "";
+  for (const w of t.split(" ")) {
+    if (row && ctx.measureText(row + " " + w).width > width) { label(row, x, y, size, color, "left"); y += size * 1.35; row = w; }
+    else row = row ? row + " " + w : w;
+  }
+  label(row, x, y, size, color, "left");
+}
+function edge(a, b) {       // where the line from a to b leaves a's box
+  const dx = b.x - a.x, dy = b.y - a.y, k = Math.min((BW / 2 + 6) / Math.abs(dx || 1e-9), (BH / 2 + 6) / Math.abs(dy || 1e-9));
+  return [a.x + dx * k, a.y + dy * k];
+}
+const LANE = { ok: 1, answer: 1, copied: 1, xcopy: 1 };   // replies travel on a parallel lane, so dots don't overlap
+function route(m) {
+  const [x1, y1] = edge(m.from, m.to), [x2, y2] = edge(m.to, m.from), d = Math.hypot(x2 - x1, y2 - y1) || 1, o = LANE[m.type] ? 12 : 0;
+  return [x1 - (y2 - y1) / d * o, y1 + (x2 - x1) / d * o, x2 - (y2 - y1) / d * o, y2 + (x2 - x1) / d * o];
+}
+const msgColor = (m) => m.lost ? COL.bad : { write: COL.write, copy: COL.copy, xcopy: COL.copy, repair: COL.copy, read: COL.read, answer: COL.read }[m.type] || COL.ok;
+const roleName = (n) => topic === "pb" ? (n.role === "leader" ? "Primary" : "Backup") : topic === "ml" ? "Leader " + "AB"[n.id]
+  : topic === "ll" ? "Replica " + (n.id + 1) : n.role === "leader" ? "Leader" : "Follower";
+
+function render() {
+  const s = Math.min(c.width / W, c.height / H);
+  ctx.setTransform(s, 0, 0, s, (c.width - W * s) / 2, (c.height - H * s) / 2);
+  ctx.fillStyle = "#121212"; ctx.fillRect(-1e4, -1e4, 2e4, 2e4);
+  const sc = SCENES[scene], inTopic = SCENES.filter((x) => x.topic === topic);
+  label(`${inTopic.indexOf(sc) + 1}/${inTopic.length}  ${sc.title}`, 40, 38, 28, COL.text, "left");
+  wrapped(sc.text, 40, 78, 17, "#aaa", 780);
+  label(TOPICS[topic].name, W - 40, 34, 20, COL.node, "right");
+  label(`writes OK: ${okWrites}`, W - 40, 64, 15, COL.ok, "right");
+  if (topic !== "ml") label(`stale reads: ${stats.stale} of ${stats.reads}`, W - 40, 88, 15, stats.stale ? COL.bad : "#999", "right");
+  if (topic !== "ll") label(`lost after OK: ${stats.lost.size}`, W - 40, topic === "ml" ? 88 : 112, 15, stats.lost.size ? COL.bad : "#999", "right");
+
+  // links
+  const L = leader(), link = (a, b, col = COL.link, dash = []) => { const [x1, y1] = edge(a, b), [x2, y2] = edge(b, a); line(x1, y1, x2, y2, col, 2, dash); };
+  if (topic === "ml") { link(clients[0], nodes[0]); link(clients[1], nodes[1]); link(nodes[0], nodes[1], cut ? COL.bad : COL.link, cut ? [8, 8] : []); }
+  else if (topic === "ll") clients.forEach((cl) => nodes.forEach((n) => link(cl, n)));
+  else if (L) {
+    link(clients[0], L);
+    nodes.forEach((n) => { if (n !== L) { link(L, n); if (topic === "lf") link(clients[1], n); } });
+    if (topic === "pb") link(clients[1], L);
+  }
+
+  // apps
+  clients.forEach((cl) => {
+    const name = topic === "ml" ? "App " + "AB"[cl.id] : cl.id ? "App reads" : "App writes";
+    box(cl.x, cl.y, 120, 56, COL.line); label(name, cl.x, cl.y, 17, COL.text);
+    const o = ops.find((x) => x.cl === cl && x.kind === "write"), waiting = o && o.t > 4;
+    label(o ? (waiting ? `${o.key}=${o.v}  waiting ${Math.floor(o.t)} s` : `write ${o.key}=${o.v} ...`) : cl.note, cl.x, cl.y + 46, 14, o ? (waiting ? COL.bad : COL.write) : cl.col);
+  });
+
+  // nodes
+  const newest = topic === "ml" ? 0 : Math.max(...nodes.filter((n) => n.alive).map(newestOf), 0);
+  for (const n of nodes) {
+    const col = !n.alive ? "#555" : n.role === "leader" ? COL.leader : COL.node;
+    if (n.flash > 0) { ctx.globalAlpha = n.flash * 0.35; ctx.fillStyle = col; ctx.fillRect(n.x - BW / 2 - 8, n.y - BH / 2 - 8, BW + 16, BH + 16); ctx.globalAlpha = 1; }
+    box(n.x, n.y, BW, BH, col, n.role === "leader" && n.alive ? 3.5 : 2);
+    label(roleName(n), n.x, n.y - 25, 16, col);
+    if (topic === "ml") ["x", "y"].forEach((k, i) => {
+      const r = n.data[k]; label(`${k} = ${r ? r.v : "-"}`, n.x, n.y + 4 + i * 24, 19, !n.alive ? "#777" : r ? [COL.write, COL.read][r.by] : "#777");
+    });
+    else label(`x = ${newestOf(n) || "-"}`, n.x, n.y + 14, 26, !n.alive ? "#777" : newestOf(n) < newest ? COL.bad : COL.text);
+    if (!n.alive) {
+      line(n.x - 70, n.y - 40, n.x + 70, n.y + 40, COL.bad, 4); line(n.x + 70, n.y - 40, n.x - 70, n.y + 40, COL.bad, 4);
+      label("crashed", n.x, n.y + BH / 2 + 15, 14, COL.bad);
+    } else if (n.wait.length && cfg.need) {
+      const i = n.log.indexOf(n.wait[0].v), have = nodes.filter((f) => f !== n && n.match[f.id] > i).length;
+      label(`confirmed by ${have} of ${cfg.need}`, n.x, n.y + BH / 2 + 17, 14, COL.write);
+    } else if (n.alive && topic !== "ml" && newestOf(n) < newest) label("behind", n.x, n.y + BH / 2 + 15, 14, COL.bad);
+  }
+  if (isLog() && !L) label("no leader, promoting...", 640, 370, 18, COL.bad);
+
+  // messages
+  for (const m of msgs) {
+    const [x1, y1, x2, y2] = route(m), t = m.lost ? m.at : m.t, x = x1 + (x2 - x1) * t, y = y1 + (y2 - y1) * t + (m.lost ? m.t * 35 : 0);
+    ctx.globalAlpha = m.lost ? Math.max(0, 1 - m.t) : 1;
+    ctx.fillStyle = msgColor(m); ctx.beginPath(); ctx.arc(x, y, m.type === "copied" ? 5 : 8, 0, 7); ctx.fill();
+    const t2 = m.type === "ok" ? "OK" : m.type === "read" ? "x?" : m.type === "copied" ? "" : String(m.v || "-");
+    if (t2) label(t2, x, y + (LANE[m.type] && m.from.x > m.to.x ? -17 : LANE[m.type] ? 18 : -17), 13, msgColor(m));
+    ctx.globalAlpha = 1;
+  }
+
+  // legend + keys
+  const leg = [[COL.write, "write"], [COL.copy, topic === "ll" ? "read repair" : "copy"], [COL.ok, "confirmation"], [COL.read, "read / answer"], [COL.bad, "lost message"]];
+  leg.filter((_, i) => !(topic === "ml" && i === 3)).forEach(([col, t], k) => {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(48 + k * 140, 598, 5, 0, 7); ctx.fill(); label(t, 60 + k * 140, 598, 13, "#999", "left");
+  });
+  label("← → scenes   ·   1-4 topics   ·   click a node: crash / restart" + (topic === "ml" ? "   ·   click the link: cut / heal" : "") + "   ·   − / + speed   ·   space pause   ·   R restart topic", W / 2, H - 16, 13, "#666");
+  label(paused ? "PAUSED" : `speed ${SPEEDS[speed]}×`, W - 40, 598, paused ? 20 : 15, paused ? COL.read : "#888", "right");
+}
+
+function setScene(k) {
+  k = Math.max(0, Math.min(SCENES.length - 1, k));
+  const t = SCENES[k].topic, first = SCENES.findIndex((s) => s.topic === t);
+  let from = scene + 1;
+  if (t !== topic || k <= scene) { resetTopic(t); from = first; }   // going back replays the topic up to that scene
+  for (let j = from; j <= k; j++) { Object.assign(cfg, SCENES[j].set); if (SCENES[j].enter) SCENES[j].enter(); }
+  scene = k; markNav();
+}
+function goTopic(t) { const k = SCENES.findIndex((s) => s.topic === t); setScene(k < 0 ? 0 : k); }
+function markNav() {
+  document.querySelectorAll("nav a[data-t]").forEach((a) => (a.dataset.t === topic ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
+  history.replaceState(null, "", "#" + topic);
+}
+
+function resize() { c.width = c.clientWidth * devicePixelRatio; c.height = c.clientHeight * devicePixelRatio; }
+let last = performance.now();
+function frame(t) {
+  const dt = Math.min((t - last) / 1000, 0.1); last = t;
+  for (let left = paused ? 0 : dt * SPEEDS[speed]; left > 1e-9; left -= 1 / 60) step(Math.min(left, 1 / 60));
+  render(); requestAnimationFrame(frame);
+}
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "ArrowRight") { if (scene < SCENES.length - 1) setScene(scene + 1); }
+  else if (e.key === "ArrowLeft") setScene(scene - 1);
+  else if (e.key >= "1" && e.key <= "4") goTopic(Object.keys(TOPICS)[e.key - 1]);
+  else if (e.key === " ") { paused = !paused; e.preventDefault(); }
+  else if (e.key === "r" || e.key === "R") goTopic(topic);
+  else if (e.key === "-" || e.key === "_") speed = Math.max(0, speed - 1);
+  else if (e.key === "+" || e.key === "=") speed = Math.min(SPEEDS.length - 1, speed + 1);
+});
+c.addEventListener("click", (e) => {
+  const s = Math.min(c.width / W, c.height / H), r = c.getBoundingClientRect();
+  const x = ((e.clientX - r.left) * devicePixelRatio - (c.width - W * s) / 2) / s, y = ((e.clientY - r.top) * devicePixelRatio - (c.height - H * s) / 2) / s;
+  const n = nodes.find((n) => Math.abs(x - n.x) < BW / 2 && Math.abs(y - n.y) < BH / 2);
+  if (n) n.alive ? crash(n) : recover(n);
+  else if (topic === "ml" && x > nodes[0].x && x < nodes[1].x && Math.abs(y - nodes[0].y) < 20) cut ? heal() : (cut = true);
+});
+document.querySelectorAll("nav a[data-t]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); goTopic(a.dataset.t); }));
+addEventListener("hashchange", () => goTopic(location.hash.slice(1)));
+addEventListener("resize", resize);
+goTopic(location.hash.slice(1)); resize(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>

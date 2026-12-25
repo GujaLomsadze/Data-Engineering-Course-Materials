@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Partitioning animation</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #121212; overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  nav { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px; background: #1a1a1a; font: 15px system-ui, sans-serif; }
+  nav a { color: #ccc; text-decoration: none; padding: 6px 12px; border-radius: 6px; }
+  nav a:hover { background: #2a2a2a; }
+  nav a:focus-visible { outline: 2px solid #ffd43b; }
+  nav a[aria-current] { background: #1c4a70; color: #fff; }
+  nav .far { margin-left: auto; }
+  canvas { display: block; width: 100%; flex: 1; min-height: 0; }
+</style>
+</head>
+<body>
+<nav aria-label="Topics">
+  <a href="index.html">☰ All topics</a>
+  <a href="#split" data-t="split">1 Range vs hash</a>
+  <a href="#modn" data-t="modn">2 Hash mod N</a>
+  <a href="#ring" data-t="ring">3 Consistent hashing</a>
+  <a href="#hot" data-t="hot">4 Hot keys</a>
+  <a class="far" href="replication.html">Replication →</a>
+</nav>
+<canvas id="c" aria-label="Animated partitioning: range vs hash, hash mod N, consistent hashing ring, hot keys"></canvas>
+<script>
+// ---- Topics. Entering a topic resets it; moving forward inside one continues it.
+const TOPICS = { split: "Range vs hash", modn: "Hash mod N", ring: "Consistent hashing", hot: "Hot keys" };
+const SCENES = [
+  { topic: "split", title: "Range: split by order id", text: "Each partition (shard) owns a range of ids. New orders always have the highest id, so one partition takes every write.",
+    set: { by: "range", reads: false } },
+  { topic: "split", title: "Range: reading a range is cheap", text: "\"Give me orders 2001 to 2100\" lives in one place, so the read asks 1 partition.",
+    set: { by: "range", reads: true } },
+  { topic: "split", title: "Hash: writes spread out", text: "Now hash(id) picks the partition. Neighbouring ids land in different places, so writes are spread.",
+    set: { by: "hash", reads: false } },
+  { topic: "split", title: "Hash: reading a range asks everyone", text: "Orders 2001 to 2100 are now scattered, so the same read asks all 3 partitions. That is the trade.",
+    set: { by: "hash", reads: true } },
+
+  { topic: "modn", title: "hash(key) % 4", text: "120 keys, 4 nodes. The number on each key is its hash. Divide by 4, and the remainder picks the node.",
+    set: { names: "ABCD" } },
+  { topic: "modn", title: "Add one node: % 5", text: "One new node changes almost every remainder. About 80% of the keys move, although only 20% had to.",
+    set: { names: "ABCDE" } },
+
+  { topic: "ring", title: "Keys and nodes on a ring", text: "Hash both keys and nodes to a place on the ring. A key belongs to the first node you meet clockwise.",
+    set: { names: "ABCD", vn: 1 } },
+  { topic: "ring", title: "Add a node", text: "E takes only the keys just before it, all from one neighbour. Every other key stays where it was.",
+    set: { names: "ABCDE", vn: 1 } },
+  { topic: "ring", title: "Node B dies", text: "All of B's keys go to the next node clockwise. Nobody else helps, so that one node is overloaded.",
+    set: { names: "ACDE", vn: 1 } },
+  { topic: "ring", title: "Virtual nodes", text: "Give each node 30 places on the ring instead of 1. The random pieces average out, and the load is almost even.",
+    set: { names: "ABCD", vn: 30 } },
+  { topic: "ring", title: "Node B dies, with virtual nodes", text: "B's 30 small pieces have different neighbours, so its keys are shared between all the other nodes.",
+    set: { names: "ACD", vn: 30 } },
+
+  { topic: "hot", title: "Normal traffic", text: "Many different keys, spread by hash. Every node has some work, and nobody is overloaded.",
+    set: { names: "ABCD", hot: false, salt: 1 } },
+  { topic: "hot", title: "One key gets famous", text: "60% of requests are now for one key. One key lives on one node, so that node's queue grows while the others have time to spare.",
+    set: { names: "ABCD", hot: true, salt: 1 } },
+  { topic: "hot", title: "Add more nodes?", text: "Two more nodes, and the queue still grows. The hot key is still one key on one node.",
+    set: { names: "ABCDEF", hot: true, salt: 1 } },
+  { topic: "hot", title: "Split the key (salting)", text: "Write to celebrity#0 ... celebrity#7 instead. The pieces land on different nodes. The price: a read must collect all 8.",
+    set: { names: "ABCDEF", hot: true, salt: 8 } },
+];
+const KEYS = 120;          // keys shown in the mod-N and ring topics
+const TRAVEL = 0.9;        // seconds for a message
+const RATE = 8;            // hot keys: requests per second in total
+const CAP = 3;             // hot keys: requests per second one node can handle
+const HOT_SHARE = 0.6;     // hot keys: share of requests for the hot key
+const NOTICE = 4;          // seconds a moved key stays highlighted
+
+const W = 1200, H = 640, CX = 380, CY = 355, RR = 180;
+const COL = { text: "#e8e8e8", line: "#d0d0d0", link: "#333", bad: "#ff6b6b", ok: "#51cf66", write: "#e599f7", read: "#ffd43b", node: "#4dabf7" };
+const NODE = { A: "#4dabf7", B: "#e599f7", C: "#ffd43b", D: "#51cf66", E: "#ffa94d", F: "#66d9e8" };
+const FONT = '"Segoe Print", "Comic Sans MS", "Comic Neue", cursive';
+const c = document.getElementById("c"), ctx = c.getContext("2d");
+const SPEEDS = [0.25, 0.5, 1, 1.5, 2, 3];
+let speed = 2, paused = false, scene = 0;
+let topic, cfg, now, keys, moved, tokens, msgs, orders, orderId, writeTimer, readTimer, readMsg, hist, load, reqTimer, tracer, bins;
+
+// FNV-1a with a final mix: 32 bits, the same result every time.
+// SEED only picks a clear picture (nodes not on top of each other); any other seed works the same way.
+const SEED = 7502;
+function hash(s) {
+  let h = 2166136261 ^ SEED;
+  for (const ch of s) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
+  h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
+  return h >>> 0;
+}
+const unit = (s) => hash(s) / 2 ** 32;     // a place on the ring, 0..1 clockwise from the top
+const makeTokens = (names, vn) => [...names].flatMap((name) => Array.from({ length: vn }, (_, i) => ({ name, u: unit(`node-${name}#${i}`) }))).sort((a, b) => a.u - b.u);
+const ownerOf = (u) => (tokens.find((t) => t.u >= u) || tokens[0]).name;     // first node clockwise
+const ownerOfKey = (k) => (topic === "modn" ? cfg.names[k.num % cfg.names.length] : ownerOf(k.u));
+const count = (name) => keys.filter((k) => k.owner === name).length;
+
+function resetTopic(t) {
+  topic = t; now = 0; cfg = {}; msgs = []; moved = null; tokens = []; tracer = null; keys = []; bins = {}; hist = []; readMsg = "";
+  orders = [[], [], []]; orderId = 2101; writeTimer = 0.3; readTimer = 1; reqTimer = 0; load = {};
+  if (t === "split") for (let id = 2096; id <= 2100; id++) orders[2].push(id);
+  if (t === "modn" || t === "ring") keys = Array.from({ length: KEYS }, (_, i) => { const s = `user-${i + 1}`; return { u: unit(s), num: hash(s) % 1000, movedAt: -99 }; });
+}
+
+function apply(set) {
+  const old = { ...cfg }; Object.assign(cfg, set);
+  if (topic === "split") {
+    if (old.by !== cfg.by) {      // same orders, placed again by the new rule
+      hist = []; msgs = []; orders = [[], [], []];
+      if (cfg.by === "range") for (let id = orderId - 5; id < orderId; id++) orders[2].push(id);
+      else for (let id = orderId - 30; id < orderId; id++) { orders[partOf(id)].push(id); hist.push(partOf(id)); }
+      orders = orders.map((o) => o.slice(-5));
+    }
+    readMsg = ""; readTimer = 1; return;
+  }
+  if (topic !== "modn") tokens = makeTokens(cfg.names, cfg.vn || 30);
+  if (topic === "hot") {
+    for (const n of cfg.names) load[n] = load[n] || { queue: [], tokens: 0, done: [] };
+    if (old.salt !== cfg.salt) Object.values(load).forEach((l) => { l.queue = []; });
+    return;
+  }
+  tracer = null; moved = 0; const fresh = !old.names || old.vn !== cfg.vn;
+  keys.forEach((k) => {
+    const to = ownerOfKey(k);
+    if (k.owner !== to) { if (!fresh) { moved++; k.movedAt = now; k.from = k.owner; } k.owner = to; k.slot = -1; }
+    if (fresh) { k.first = to; k.movedAt = -99; }
+  });
+  if (fresh) moved = null;
+  if (topic === "modn") layoutBins();
+}
+
+// ---- mod N: keys sit in bins; a key that stays keeps its slot
+const binX = (i, n) => W / 2 + (i - (n - 1) / 2) * 222;
+function layoutBins() {
+  [...cfg.names].forEach((name, i) => {
+    bins[name] = bins[name] || { x: W + 150 }; bins[name].tx = binX(i, cfg.names.length);
+    const mine = keys.filter((k) => k.owner === name), used = new Set(mine.filter((k) => k.slot >= 0).map((k) => k.slot));
+    let s = 0; mine.forEach((k) => { if (k.slot < 0) { while (used.has(s)) s++; k.slot = s; used.add(s); } });
+  });
+  for (const n of Object.keys(bins)) if (!cfg.names.includes(n)) delete bins[n];
+}
+const slotPos = (k) => [bins[k.owner].tx - 82 + (k.slot % 6) * 33, 220 + Math.floor(k.slot / 6) * 33];
+
+const partOf = (id) => (cfg.by === "range" ? Math.min(2, Math.floor((id - 1) / 1000)) : hash("order-" + id) % 3);
+const PART = [[850, 195], [850, 340], [850, 485]], WRITER = [150, 240], READER = [150, 440];
+
+function stepSplit(dt) {
+  if ((writeTimer -= dt) <= 0) { writeTimer = 0.6; const id = orderId++, p = partOf(id); msgs.push({ type: "write", id, p, t: 0 }); }
+  if (cfg.reads && (readTimer -= dt) <= 0) {
+    readTimer = 5; readMsg = "asking...";
+    const ps = cfg.by === "range" ? [2] : [0, 1, 2]; ps.forEach((p) => msgs.push({ type: "read", p, t: 0, of: ps.length }));
+  }
+  for (const m of [...msgs]) {
+    if ((m.t += dt / TRAVEL) < 1) continue;
+    m.done = true;
+    if (m.type === "write") { orders[m.p].push(m.id); if (orders[m.p].length > 5) orders[m.p].shift(); hist.push(m.p); if (hist.length > 30) hist.shift(); }
+    else if (m.type === "read") msgs.push({ type: "answer", p: m.p, t: 0, of: m.of });
+    else readMsg = `asked ${m.of} of 3 partitions`;
+  }
+  msgs = msgs.filter((m) => !m.done);
+}
+const share = (p) => (hist.length ? hist.filter((x) => x === p).length / hist.length : 0);
+
+function stepHot(dt) {
+  reqTimer += dt * RATE;
+  while (reqTimer >= 1) {
+    reqTimer--; const hot = cfg.hot && Math.random() < HOT_SHARE;
+    const key = hot ? (cfg.salt > 1 ? `celebrity#${Math.floor(Math.random() * cfg.salt)}` : "celebrity") : `user-${Math.floor(Math.random() * 1e6)}`;
+    msgs.push({ hot, to: ownerOf(unit(key)), t: 0 });
+  }
+  for (const m of msgs) if ((m.t += dt / TRAVEL) >= 1) { load[m.to].queue.push(m.hot); m.done = true; }
+  msgs = msgs.filter((m) => !m.done);
+  for (const l of Object.values(load)) {     // token bucket: a node handles at most CAP per second
+    l.tokens = Math.min(1, l.tokens + CAP * dt);
+    if (l.queue.length && l.tokens >= 1) { l.tokens--; l.queue.shift(); l.done.push(now); }
+    l.done = l.done.filter((t) => now - t < 3);
+  }
+}
+const busy = (l) => Math.min(1, l.done.length / (CAP * 3));
+
+function stepRing(dt) {      // one key at a time walks clockwise to its node
+  if (cfg.vn > 1) { tracer = null; return; }
+  if (!tracer || (tracer.wait -= dt) <= 0) {
+    const k = keys[Math.floor(Math.random() * KEYS)], end = (tokens.find((t) => t.u >= k.u) || { u: tokens[0].u + 1 }).u;
+    tracer = { u: k.u, start: k.u, end, name: k.owner, wait: Infinity };
+  }
+  if (tracer.u < tracer.end) { tracer.u = Math.min(tracer.end, tracer.u + dt * 0.12); if (tracer.u >= tracer.end) tracer.wait = 1.2; }
+}
+
+function step(dt) {
+  now += dt;
+  if (topic === "split") stepSplit(dt);
+  else if (topic === "hot") stepHot(dt);
+  else if (topic === "ring") stepRing(dt);
+  else {
+    const e = Math.min(1, dt * 3);
+    Object.values(bins).forEach((b) => { b.x += (b.tx - b.x) * e; });
+    keys.forEach((k) => { const [x, y] = slotPos(k); if (k.x === undefined) { k.x = x; k.y = y; } k.x += (x - k.x) * e; k.y += (y - k.y) * e; });
+  }
+}
+
+// ---- drawing (slightly wobbly lines, to match a whiteboard)
+const wob = (x, y, s) => [x + Math.sin(s * 12.9 + x) * 1.2, y + Math.cos(s * 7.3 + y) * 1.2];
+function line(x1, y1, x2, y2, color, w = 2, dash = []) {
+  ctx.strokeStyle = color; ctx.lineWidth = w; ctx.setLineDash(dash); ctx.beginPath();
+  const [a, b] = wob(x1, y1, 1), [d, e] = wob(x2, y2, 2);
+  ctx.moveTo(a, b); ctx.quadraticCurveTo((a + d) / 2 + 2, (b + e) / 2 - 2, d, e); ctx.stroke(); ctx.setLineDash([]);
+}
+function box(x, y, w, h, color, lw = 2) {
+  const l = x - w / 2, r = x + w / 2, t = y - h / 2, b = y + h / 2;
+  ctx.fillStyle = "#1a1a1a"; ctx.fillRect(l, t, w, h);
+  line(l, t, r, t, color, lw); line(r, t, r, b, color, lw); line(r, b, l, b, color, lw); line(l, b, l, t, color, lw);
+}
+function label(t, x, y, size, color, align = "center") {
+  ctx.fillStyle = color; ctx.font = `${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = "middle"; ctx.fillText(t, x, y);
+}
+function wrapped(t, x, y, size, color, width) {
+  ctx.font = `${size}px ${FONT}`; let row = "";
+  for (const w of t.split(" ")) {
+    if (row && ctx.measureText(row + " " + w).width > width) { label(row, x, y, size, color, "left"); y += size * 1.35; row = w; }
+    else row = row ? row + " " + w : w;
+  }
+  label(row, x, y, size, color, "left");
+}
+function dot(x, y, r, color) { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); }
+function bar(x, y, w, h, part, color) { ctx.fillStyle = "#2a2a2a"; ctx.fillRect(x, y, w, h); ctx.fillStyle = color; ctx.fillRect(x, y, w * Math.min(1, part), h); }
+const pct = (x) => Math.round(x * 100) + "%";
+const movedLabel = () => moved !== null && label(`moved: ${moved} of ${KEYS} keys (${pct(moved / KEYS)})`, W - 40, 72, 20, moved > KEYS / 2 ? COL.bad : COL.ok, "right");
+
+function renderSplit() {
+  box(...WRITER, 130, 60, COL.line); label("New orders", ...WRITER, 17, COL.text);
+  label(`next id: ${orderId}`, WRITER[0], WRITER[1] + 48, 14, COL.write);
+  if (cfg.reads) {
+    box(...READER, 130, 60, COL.line); label("Report", ...READER, 17, COL.text);
+    label("orders 2001 to 2100", READER[0], READER[1] + 48, 14, COL.read); label(readMsg, READER[0], READER[1] + 72, 14, COL.read);
+  }
+  PART.forEach(([x, y], p) => {
+    line(WRITER[0] + 72, WRITER[1], x - 165, y - 10, COL.link);
+    if (cfg.reads) line(READER[0] + 72, READER[1], x - 165, y + 15, COL.link);
+    const s = share(p), hot = s > 0.7 && hist.length > 4;
+    box(x, y, 310, 118, hot ? COL.bad : COL.node, hot ? 3.5 : 2);
+    label(`Partition ${p + 1}`, x - 140, y - 38, 16, hot ? COL.bad : COL.node, "left");
+    label(cfg.by === "range" ? ["ids 1 to 1000", "ids 1001 to 2000", "ids 2001 and up"][p] : `hash(id) % 3 = ${p}`, x + 140, y - 38, 14, "#aaa", "right");
+    const ids = orders[p].length ? orders[p] : cfg.by === "range" ? (p ? [1996, 1997, 1998, 1999, 2000] : [996, 997, 998, 999, 1000]) : [];
+    label(ids.join("  "), x, y - 4, 18, COL.text);
+    bar(x - 140, y + 26, 160, 12, s, hot ? COL.bad : COL.ok); label(`${pct(s)} of writes`, x + 140, y + 32, 14, hot ? COL.bad : "#aaa", "right");
+  });
+  for (const m of msgs) {
+    const [x, y] = PART[m.p], w = m.type === "write", a = w ? [WRITER[0] + 72, WRITER[1]] : [READER[0] + 72, READER[1]], b = [x - 165, w ? y - 10 : y + 15];
+    const t = m.type === "answer" ? 1 - m.t : m.t, mx = a[0] + (b[0] - a[0]) * t, my = a[1] + (b[1] - a[1]) * t;
+    dot(mx, my, 8, w ? COL.write : COL.read); label(w ? m.id : m.type === "read" ? "?" : "rows", mx, my - 17, 13, w ? COL.write : COL.read);
+  }
+}
+
+function renderModn() {
+  const n = cfg.names.length;
+  [...cfg.names].forEach((name, i) => {
+    const b = bins[name]; box(b.x, 355, 206, 326, NODE[name], 2.5);
+    label(`Node ${name}`, b.x, 172, 17, NODE[name]);
+    label(`remainder ${i}  ·  ${count(name)} keys`, b.x, 538, 14, "#aaa");
+  });
+  keys.forEach((k) => {
+    const fresh = now - k.movedAt < NOTICE;
+    dot(k.x, k.y, 14, NODE[k.first]); if (fresh) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(k.x, k.y, 15, 0, 7); ctx.stroke(); }
+    label(k.num, k.x, k.y + 1, 11, "#111");
+  });
+  const k = keys.find((x) => x.num % 4 !== x.num % 5) || keys[0];
+  label(n === 5 ? `example: ${k.num} % 4 = ${k.num % 4}  →  ${k.num} % 5 = ${k.num % 5}, so it moves` : `example: ${k.num} % ${n} = ${k.num % n}, so it lives on node ${cfg.names[k.num % n]}`, W / 2, 568, 16, COL.text);
+  if (moved) label("colour = the node where the key lived first", 40, 598, 13, "#999", "left");
+  movedLabel();
+}
+
+const at = (u, r) => { const a = u * 2 * Math.PI - Math.PI / 2; return [CX + r * Math.cos(a), CY + r * Math.sin(a)]; };
+function arc(u1, u2, r, color, w) { ctx.strokeStyle = color; ctx.lineWidth = w; ctx.beginPath(); ctx.arc(CX, CY, r, u1 * 2 * Math.PI - Math.PI / 2, u2 * 2 * Math.PI - Math.PI / 2); ctx.stroke(); }
+function renderRing() {
+  tokens.forEach((t, i) => arc(i ? tokens[i - 1].u : tokens[tokens.length - 1].u - 1, t.u, RR, NODE[t.name], 10));
+  keys.forEach((k) => {
+    const [x, y] = at(k.u, RR - 22), fresh = now - k.movedAt < NOTICE;
+    dot(x, y, fresh ? 7 : 4.5, NODE[k.owner]); if (fresh) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 8, 0, 7); ctx.stroke(); }
+  });
+  tokens.forEach((t) => {
+    const [x, y] = at(t.u, RR);
+    if (cfg.vn > 1) { dot(x, y, 5, "#121212"); dot(x, y, 3.5, NODE[t.name]); return; }
+    dot(x, y, 21, "#1a1a1a"); ctx.strokeStyle = NODE[t.name]; ctx.lineWidth = 3.5; ctx.beginPath(); ctx.arc(x, y, 20, 0, 7); ctx.stroke(); label(t.name, x, y + 1, 19, NODE[t.name]);
+  });
+  if (tracer) {
+    arc(tracer.start, tracer.u, RR - 48, "#fff", 2); const [x, y] = at(tracer.u, RR - 48); dot(x, y, 6, "#fff");
+    label("this key walks", CX, CY - 12, 15, "#aaa"); label(tracer.u >= tracer.end ? `and lands on ${tracer.name}` : "clockwise...", CX, CY + 12, 15, tracer.u >= tracer.end ? NODE[tracer.name] : "#aaa");
+  } else label(`${tokens.length} places on the ring`, CX, CY, 15, "#aaa");
+  label("small dots = keys", CX, 570, 13, "#999");
+  // load per node; red = far above the fair share
+  const fair = KEYS / cfg.names.length;
+  label(`keys per node (fair share: ${Math.round(fair)})`, 740, 170, 17, COL.text, "left");
+  [...cfg.names].forEach((name, i) => {
+    const y = 215 + i * 56, n = count(name), over = n > fair * 1.6, got = keys.filter((k) => k.owner === name && now - k.movedAt < NOTICE).length;
+    label(name, 750, y, 22, NODE[name]); bar(780, y - 13, 260, 26, n / KEYS, NODE[name]);
+    line(780 + 260 / cfg.names.length, y - 18, 780 + 260 / cfg.names.length, y + 18, "#fff", 2, [4, 4]);
+    label(String(n) + (got ? `  (+${got})` : ""), 1055, y, 18, over ? COL.bad : COL.text, "left");
+  });
+  movedLabel();
+}
+
+const hotY = (i, n) => 355 + (i - (n - 1) / 2) * 72;
+function renderHot() {
+  const names = [...cfg.names], n = names.length, app = [140, 355];
+  box(...app, 120, 60, COL.line); label("Requests", ...app, 17, COL.text); label(`${RATE} per second`, app[0], app[1] + 48, 14, "#aaa");
+  names.forEach((name, i) => {
+    const y = hotY(i, n), l = load[name], b = busy(l), q = l.queue.length, over = q > 8, col = over ? COL.bad : NODE[name];
+    line(app[0] + 66, app[1], 555, y, COL.link); line(555, y, 760, y, COL.link);
+    box(860, y, 190, 56, col, over ? 3.5 : 2); label(`Node ${name}`, 780, y - 10, 16, col, "left"); label(`busy ${pct(b)}`, 940, y - 10, 13, "#aaa", "right"); bar(780, y + 8, 160, 9, b, b > 0.9 ? COL.bad : COL.ok);
+    l.queue.slice(0, 14).forEach((hot, k) => dot(748 - k * 14, y, 5.5, hot ? COL.bad : COL.write));
+    label(q > 1 ? `${q} waiting` : "", 975, y, 16, over ? COL.bad : "#aaa", "left");
+  });
+  for (const m of msgs) { const y = hotY(cfg.names.indexOf(m.to), n); const a = Math.min(1, m.t / 0.7), b = Math.max(0, (m.t - 0.7) / 0.3), end = 748 - 14 * Math.min(14, load[m.to].queue.length);
+    dot(app[0] + 66 + (555 - app[0] - 66) * a + (end - 555) * b, app[1] + (y - app[1]) * a, 6, m.hot ? COL.bad : COL.write); }
+  dot(48, 598, 5, COL.write); label("normal keys", 60, 598, 13, "#999", "left"); dot(188, 598, 5, COL.bad);
+  label(cfg.salt > 1 ? "celebrity#0 ... #7" : "the hot key", 200, 598, 13, "#999", "left"); label(`one node handles ${CAP} per second`, 360, 598, 13, "#999", "left");
+}
+
+function render() {
+  const s = Math.min(c.width / W, c.height / H);
+  ctx.setTransform(s, 0, 0, s, (c.width - W * s) / 2, (c.height - H * s) / 2);
+  ctx.fillStyle = "#121212"; ctx.fillRect(-1e4, -1e4, 2e4, 2e4);
+  const sc = SCENES[scene], mine = SCENES.filter((x) => x.topic === topic);
+  label(`${mine.indexOf(sc) + 1}/${mine.length}  ${sc.title}`, 40, 38, 28, COL.text, "left");
+  wrapped(sc.text, 40, 78, 17, "#aaa", 740);
+  label(TOPICS[topic], W - 40, 34, 20, COL.node, "right");
+  ({ split: renderSplit, modn: renderModn, ring: renderRing, hot: renderHot })[topic]();
+  label("← → scenes   ·   1-4 topics   ·   − / + speed   ·   space pause   ·   R restart topic", W / 2, H - 16, 13, "#666");
+  label(paused ? "PAUSED" : `speed ${SPEEDS[speed]}×`, W - 40, 598, paused ? 20 : 15, paused ? COL.read : "#888", "right");
+}
+
+function setScene(k) {
+  k = Math.max(0, Math.min(SCENES.length - 1, k));
+  const t = SCENES[k].topic, first = SCENES.findIndex((s) => s.topic === t);
+  let from = scene + 1;
+  if (t !== topic || k <= scene) { resetTopic(t); from = first; }   // going back replays the topic up to that scene
+  for (let j = from; j <= k; j++) apply(SCENES[j].set);
+  scene = k; markNav();
+}
+function goTopic(t) { const k = SCENES.findIndex((s) => s.topic === t); setScene(k < 0 ? 0 : k); }
+function markNav() {
+  document.querySelectorAll("nav a[data-t]").forEach((a) => (a.dataset.t === topic ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
+  history.replaceState(null, "", "#" + topic);
+}
+
+function resize() { c.width = c.clientWidth * devicePixelRatio; c.height = c.clientHeight * devicePixelRatio; }
+let last = performance.now();
+function frame(t) {
+  const dt = Math.min((t - last) / 1000, 0.1); last = t;
+  for (let left = paused ? 0 : dt * SPEEDS[speed]; left > 1e-9; left -= 1 / 60) step(Math.min(left, 1 / 60));
+  render(); requestAnimationFrame(frame);
+}
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "ArrowRight") { if (scene < SCENES.length - 1) setScene(scene + 1); }
+  else if (e.key === "ArrowLeft") setScene(scene - 1);
+  else if (e.key >= "1" && e.key <= "4") goTopic(Object.keys(TOPICS)[e.key - 1]);
+  else if (e.key === " ") { paused = !paused; e.preventDefault(); }
+  else if (e.key === "r" || e.key === "R") goTopic(topic);
+  else if (e.key === "-" || e.key === "_") speed = Math.max(0, speed - 1);
+  else if (e.key === "+" || e.key === "=") speed = Math.min(SPEEDS.length - 1, speed + 1);
+});
+document.querySelectorAll("nav a[data-t]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); goTopic(a.dataset.t); }));
+addEventListener("hashchange", () => goTopic(location.hash.slice(1)));
+addEventListener("resize", resize);
+goTopic(location.hash.slice(1)); resize(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
